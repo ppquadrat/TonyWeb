@@ -39,8 +39,13 @@ export const useKeyboardShortcuts = ({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-        // Ignore if user is typing in a text input (e.g. Save Modal)
-        if ((e.target as HTMLElement).tagName === 'INPUT') return;
+        // A focused part of the page (such as the notes list) already handled this key
+        if (e.defaultPrevented) return;
+        // Ignore if user is typing in a text input (e.g. Save Modal), or using a slider
+        const target = e.target as HTMLElement;
+        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable) return;
+        // Space and Enter press a focused button or link from the keyboard; leave them to it
+        if ((e.code === 'Space' || e.key === 'Enter') && target.closest('button, a, summary, [role="listbox"]')) return;
         
         // Playback
         if (e.code === 'Space') { 

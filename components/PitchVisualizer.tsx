@@ -405,6 +405,8 @@ const PitchVisualizer: React.FC<PitchVisualizerProps> = ({
   return (
     <div className="flex-1 relative overflow-hidden bg-white min-h-0">
         <div 
+            role="img"
+            aria-label="Pitch view, a picture of the pitch curve and notes. To work with notes from the keyboard, turn on screen reader mode and use the Notes list."
             ref={containerRef} 
             className="absolute inset-0 overflow-hidden bg-white select-none"
             data-testid="pitch-view"

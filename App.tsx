@@ -19,6 +19,21 @@ import { sliceAudioBuffer } from './utils/audioUtils';
 import { getArtifactDownloads, artifactFilename } from './utils/artifactDownloads';
 import { clampViewStart, clampZoom, getMinZoom, wheelZoomFactor, followPlayhead, revealCursor, loopRange } from './utils/viewUtils';
 import { X, Loader2 } from 'lucide-react';
+import { NotesPanel, FeedbackSettings, NoteEdit, AuditionMode } from './components/NotesPanel';
+import { announce, registerLiveRegions } from './services/announcer';
+import type { Earcon } from './services/audioService';
+import { detectNotes } from './utils/noteEditing';
+import { spokenPitch } from './utils/a11yFormat';
+
+// Screen reader mode and its sound settings are remembered between visits
+const A11Y_KEY = 'tonyweb.screenReaderMode';
+const loadA11y = (): { mode: boolean, feedback: FeedbackSettings } => {
+  const fallback = { mode: false, feedback: { earcons: true, earconVolume: 0.3, playAfterChange: true } };
+  try {
+    const saved = JSON.parse(localStorage.getItem(A11Y_KEY) ?? 'null');
+    return saved ? { mode: !!saved.mode, feedback: { ...fallback.feedback, ...saved.feedback } } : fallback;
+  } catch { return fallback; }
+};
 
 function App() {
   // --- Audio & Playback State ---
@@ -53,6 +68,18 @@ function App() {
   const [activeLayerId, setActiveLayerId] = useState<string | null>(null);
   const [selectedSegment, setSelectedSegment] = useState<SegmentRef | null>(null);
   const [editingSegment, setEditingSegment] = useState<SegmentRef | null>(null);
+
+  // --- Screen reader mode: Notes list, action sounds, notes played after a change ---
+  const [screenReaderMode, setScreenReaderMode] = useState(() => loadA11y().mode);
+  const [feedback, setFeedback] = useState<FeedbackSettings>(() => loadA11y().feedback);
+  useEffect(() => {
+    try { localStorage.setItem(A11Y_KEY, JSON.stringify({ mode: screenReaderMode, feedback })); } catch {}
+    audioService.setEarcons(screenReaderMode && feedback.earcons, feedback.earconVolume);
+  }, [screenReaderMode, feedback]);
+  const sound = useCallback((e: Earcon) => audioService.earcon(e), []);
+  const politeRef = useRef<HTMLDivElement>(null);
+  const assertiveRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { registerLiveRegions(politeRef.current, assertiveRef.current); }, []);
 
   // Separate loading state (not part of history)
   const [analysisStatus, setAnalysisStatus] = useState({ isAnalyzing: false, progress: 0 });
@@ -236,6 +263,7 @@ function App() {
 
   const runPitchAnalysis = async (buffer: AudioBuffer, segmentLayers: SegmentLayer[] = []) => {
     setAnalysisStatus({ isAnalyzing: true, progress: 0 });
+    announce('Analysing pitch. This can take a while for long recordings.');
     try {
       const channelData = buffer.getChannelData(0);
       const frames = await extractPitch(channelData, buffer.sampleRate, (p) => {
@@ -243,6 +271,8 @@ function App() {
       });
       setAnalysisStatus({ isAnalyzing: false, progress: 1 });
       resetHistory({ pitchData: frames, notes: [], segmentLayers });
+      sound('done');
+      announce('Pitch analysis finished. In the Notes section, use "Detect notes from pitch" to make notes.');
 
       // Trigger Spectrogram generation in background
       generateSpectrogram(buffer).then(data => {
@@ -252,6 +282,7 @@ function App() {
     } catch (e) {
       console.error(e);
       setAnalysisStatus({ isAnalyzing: false, progress: 0 });
+      sound('error');
       alert("Analysis failed.");
     }
   };
@@ -525,6 +556,8 @@ function App() {
     setTimeout(() => { document.body.removeChild(link); URL.revokeObjectURL(url); }, 250);
   };
 
+  const savedFeedback = (name: string) => { sound('done'); announce(`Saved ${name}`); };
+
   const saveFileAs = useCallback(async (content: string, defaultName: string, type: string, ext: string, desc: string, forceNew = false) => {
       // 0. Inside a claude.ai artifact preview, save through the viewer
       const artifactDownloads = await getArtifactDownloads();
@@ -532,6 +565,7 @@ function App() {
           const filename = artifactFilename(defaultName);
           try {
               await artifactDownloads.save({ filename, data: new Blob([content]) });
+              savedFeedback(filename);
               if (filename !== defaultName && !filename.endsWith('.json')) {
                   alert(`Saved as "${filename}". Remove the ".txt" ending to open it in other programs.`);
               }
@@ -547,6 +581,7 @@ function App() {
                const writable = await projectHandle.createWritable();
                await writable.write(content);
                await writable.close();
+               savedFeedback(projectHandle.name ?? defaultName);
                return;
            } catch(err) { console.error("Overwrite failed", err); /* Fallback */ }
       }
@@ -562,6 +597,7 @@ function App() {
               const writable = await handle.createWritable();
               await writable.write(content);
               await writable.close();
+              savedFeedback(handle.name ?? defaultName);
               return;
           } catch (err: any) { if (err.name !== 'AbortError') console.error(err); else return; }
       }
@@ -576,6 +612,7 @@ function App() {
       if (saveModalConfig) {
           let name = saveFileNameInput.trim() || saveModalConfig.defaultName;
           downloadFile(saveModalConfig.content, name, saveModalConfig.type);
+          savedFeedback(name);
       }
       setSaveModalOpen(false);
       setSaveModalConfig(null);
@@ -1014,6 +1051,79 @@ function App() {
     handleSelectionChange(null);
   }, [handleSelectionChange]);
 
+  // --- Notes list (screen reader mode) ---
+  const undoWithFeedback = useCallback(() => {
+    if (!canUndo) { sound('error'); announce('Nothing to undo'); return; }
+    undo(); sound('undo'); announce('Undone');
+  }, [canUndo, undo, sound]);
+  const redoWithFeedback = useCallback(() => {
+    if (!canRedo) { sound('error'); announce('Nothing to redo'); return; }
+    redo(); sound('success'); announce('Redone');
+  }, [canRedo, redo, sound]);
+
+  // A note chosen in the list becomes the selected note and the looped selection, as a
+  // double click on it does, so the picture follows for anyone who can see some of it
+  const handleListActivate = useCallback((note: Note) => {
+    setSelectedNoteId(note.id);
+    setSelectedSegment(null);
+    setSelectionRange([note.start, note.end]);
+    setIsLooping(true);
+    if (!stateRef.current.isPlaying) setCurrentTime(note.start);
+  }, []);
+
+  const auditionTimerRef = useRef<number | undefined>(undefined);
+  const handleNoteEdit = useCallback((edit: NoteEdit) => {
+    commitHistory({ ...analysis, notes: edit.notes });
+    const selected = edit.select ? edit.notes.find(n => n.id === edit.select) : undefined;
+    if (selected) handleListActivate(selected);
+    else if (edit.select === null) { setSelectedNoteId(null); setSelectionRange(null); setIsLooping(false); }
+    announce(edit.message);
+
+    const s = stateRef.current;
+    const heard = edit.audition ? edit.notes.find(n => n.id === edit.audition) : undefined;
+    if (heard && s.isPlaying && s.audioBuffer) {
+      // Playing already: restart the loop so the change is heard at once (as after a mouse drag)
+      audioService.stop();
+      playInternal({ ...s, notes: edit.notes, selectionRange: [heard.start, heard.end], isLooping: true, currentTime: heard.start });
+    } else if (heard && feedback.playAfterChange) {
+      // Wait a moment so a quick run of key presses plays only the final note
+      window.clearTimeout(auditionTimerRef.current);
+      auditionTimerRef.current = window.setTimeout(() => audioService.auditionTone(heard.pitch, heard.start, heard.end), 250);
+    } else if (edit.earcon) {
+      sound(edit.earcon);
+    }
+  }, [analysis, commitHistory, handleListActivate, feedback.playAfterChange, sound]);
+
+  const handleAudition = useCallback((note: Note, mode: AuditionMode) => {
+    const s = stateRef.current;
+    if (!s.audioBuffer) return;
+    if (s.isPlaying) { audioService.stop(); setIsPlaying(false); }
+    window.clearTimeout(auditionTimerRef.current);
+    if (mode === 'sung') audioService.auditionClip(s.audioBuffer, note.start, note.end);
+    else if (mode === 'tone') audioService.auditionTone(note.pitch, note.start, note.end);
+    else audioService.auditionCompare(s.audioBuffer, note.start, note.end, note.pitch);
+  }, []);
+
+  const handleDetectNotes = useCallback(() => {
+    if (!audioBuffer || analysis.pitchData.length === 0) return;
+    const found = detectNotes(analysis.pitchData, YIN_HOP_SIZE / audioBuffer.sampleRate);
+    if (found.length === 0) { sound('error'); announce('No notes found in the pitch'); return; }
+    const replaced = analysis.notes.length;
+    commitHistory({ ...analysis, notes: found });
+    setSelectedNoteId(null);
+    sound('done');
+    announce(`Found ${found.length} notes${replaced ? `, replacing ${replaced}. Control Z undoes this` : ''}. The first is ${spokenPitch(found[0].pitch)}.`);
+  }, [audioBuffer, analysis, commitHistory, sound]);
+
+  const toggleScreenReaderMode = useCallback(() => {
+    setScreenReaderMode(on => {
+      announce(on
+        ? 'Screen reader mode off'
+        : 'Screen reader mode on. The Notes section is after the pitch view. In the Notes list, press H to hear the keys.');
+      return !on;
+    });
+  }, []);
+
   useKeyboardShortcuts({
     onPlayPause: handlePlayPause,
     onDeleteNotes: handleDelete,
@@ -1022,8 +1132,8 @@ function App() {
     onSegmentEnter: handleSegmentEnter,
     onToggleCandidates: () => setShowCandidates(p => !p),
     onSaveProject: handleSaveProject,
-    onUndo: undo,
-    onRedo: redo,
+    onUndo: undoWithFeedback,
+    onRedo: redoWithFeedback,
     onPitchCorrection: handlePitchCorrection,
     onSeek: handleSeek,
     onExtendSelection: handleExtendSelection,
@@ -1062,17 +1172,18 @@ function App() {
         onShiftUp={() => handlePitchCorrection('up')} onShiftDown={() => handlePitchCorrection('down')}
         onRecalculateCandidates={handleRecalculateCandidates} onDeletePitch={handleDeletePitch}
         onCreateNote={handleCreateNote} onDeleteNote={handleDeleteNotes} onSplitNote={handleSplitNote}
-        canUndo={canUndo} canRedo={canRedo} onUndo={undo} onRedo={redo}
+        canUndo={canUndo} canRedo={canRedo} onUndo={undoWithFeedback} onRedo={redoWithFeedback}
+        screenReaderMode={screenReaderMode} onToggleScreenReaderMode={toggleScreenReaderMode}
       />
 
       {/* Save Modal */}
       {saveModalOpen && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm">
-              <div className="bg-white p-6 rounded-lg shadow-2xl w-96 border">
-                  <h3 className="text-lg font-semibold mb-4">Save File</h3>
-                  <input autoFocus type="text" className="w-full border rounded px-3 py-2 mb-6"
+              <div role="dialog" aria-modal="true" aria-labelledby="save-dialog-title" className="bg-white p-6 rounded-lg shadow-2xl w-96 border">
+                  <h3 id="save-dialog-title" className="text-lg font-semibold mb-4">Save File</h3>
+                  <input autoFocus type="text" aria-label="File name" className="w-full border rounded px-3 py-2 mb-6"
                       value={saveFileNameInput} onChange={(e) => setSaveFileNameInput(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleSaveModalConfirm()}
+                      onKeyDown={(e) => { if (e.key === 'Enter') handleSaveModalConfirm(); if (e.key === 'Escape') setSaveModalOpen(false); }}
                   />
                   <div className="flex justify-end gap-3">
                       <button onClick={() => setSaveModalOpen(false)} className="px-4 py-2 hover:bg-gray-100 rounded">Cancel</button>
@@ -1085,10 +1196,10 @@ function App() {
       {/* Locate Modal */}
       {locateModalOpen && pendingProjectData && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm">
-              <div className="bg-white p-6 rounded-lg shadow-2xl w-[450px] border">
-                  <h3 className="text-lg font-semibold mb-2">Locate Audio File</h3>
+              <div role="dialog" aria-modal="true" aria-labelledby="locate-dialog-title" className="bg-white p-6 rounded-lg shadow-2xl w-[450px] border">
+                  <h3 id="locate-dialog-title" className="text-lg font-semibold mb-2">Locate Audio File</h3>
                   {locatingFile ? (
-                      <div className="flex items-center gap-3 bg-blue-50 border-l-4 border-blue-400 p-4 mb-4 text-sm text-blue-800" data-testid="locate-loading">
+                      <div role="status" className="flex items-center gap-3 bg-blue-50 border-l-4 border-blue-400 p-4 mb-4 text-sm text-blue-800" data-testid="locate-loading">
                           <Loader2 size={18} className="animate-spin shrink-0" />
                           <span>Loading <strong>{locatingFile}</strong>…<br/>Long recordings can take a minute to decode.</span>
                       </div>
@@ -1100,7 +1211,7 @@ function App() {
                   )}
                   <div className="flex justify-end gap-3">
                       <button onClick={() => { setLocateModalOpen(false); setPendingProjectData(null); }} disabled={!!locatingFile} className="px-4 py-2 hover:bg-gray-100 rounded disabled:opacity-50">Cancel</button>
-                      <button onClick={() => fileLocateInputRef.current?.click()} disabled={!!locatingFile} className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50">Locate File...</button>
+                      <button autoFocus onClick={() => fileLocateInputRef.current?.click()} disabled={!!locatingFile} className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50">Locate File...</button>
                   </div>
                   <input ref={fileLocateInputRef} type="file" accept="audio/*" onChange={(e) => { if(e.target.files?.[0]) handleLocateAudio(e.target.files[0]); e.target.value = ''; }} className="hidden" />
               </div>
@@ -1108,12 +1219,12 @@ function App() {
       )}
 
       {/* Main View */}
-      <div className="flex-1 relative flex flex-col min-h-0 bg-white">
+      <main className="flex-1 relative flex flex-col min-h-0 bg-white">
         {analysisStatus.isAnalyzing && (
             <div className="absolute inset-0 z-50 flex items-center justify-center bg-white/80 backdrop-blur-sm">
                 <div className="bg-white p-6 rounded-lg shadow-xl border text-center">
                     <h3 className="text-xl font-semibold mb-2">Extracting Pitch...</h3>
-                    <div className="w-64 h-2 bg-gray-200 rounded-full overflow-hidden">
+                    <div role="progressbar" aria-label="Pitch analysis" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(analysisStatus.progress * 100)} className="w-64 h-2 bg-gray-200 rounded-full overflow-hidden">
                         <div className="h-full bg-blue-600 transition-all" style={{ width: `${analysisStatus.progress * 100}%` }} />
                     </div>
                 </div>
@@ -1126,6 +1237,7 @@ function App() {
                 <span className="font-semibold text-gray-500 text-xs uppercase">Note Pitch</span>
                 <input 
                     type="number" 
+                    aria-label="Note pitch in hertz"
                     step="0.01"
                     className="w-20 border rounded px-1 py-0.5 text-right font-mono"
                     value={pitchInputValue}
@@ -1139,6 +1251,7 @@ function App() {
                     onClick={() => { setSelectedNoteId(null); setSelectionRange(null); setIsLooping(false); }}
                     className="p-1 hover:bg-gray-100 text-gray-400 rounded"
                     title="Close"
+                    aria-label="Close note pitch"
                 >
                     <X size={14} />
                 </button>
@@ -1166,7 +1279,24 @@ function App() {
                 <div className="text-center"><p className="text-3xl font-bold">Tony Web</p><p>Load an audio file to begin</p></div>
             </div>
         )}
-      </div>
+      </main>
+
+      {screenReaderMode && (
+        <NotesPanel
+          notes={analysis.notes}
+          pitchData={analysis.pitchData}
+          duration={duration}
+          hasPitch={analysis.pitchData.length > 0}
+          selectedNoteId={selectedNoteId}
+          settings={feedback}
+          onSettingsChange={setFeedback}
+          onActivate={handleListActivate}
+          onEdit={handleNoteEdit}
+          onAudition={handleAudition}
+          onDetect={handleDetectNotes}
+          onFeedback={sound}
+        />
+      )}
 
       <SegmentLanes
         layers={analysis.segmentLayers}
@@ -1204,6 +1334,10 @@ function App() {
         playbackSpeed={playbackSpeed}
         onPlaybackSpeedChange={handleSpeedChange}
       />
+
+      {/* Live regions: text put here is read out by screen readers (see services/announcer.ts) */}
+      <div ref={politeRef} role="status" aria-live="polite" aria-atomic="true" className="sr-only" data-testid="announcer" />
+      <div ref={assertiveRef} role="alert" aria-live="assertive" aria-atomic="true" className="sr-only" />
     </div>
   );
 }

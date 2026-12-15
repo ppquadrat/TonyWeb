@@ -17,6 +17,14 @@ interface MixerProps {
   onPlaybackSpeedChange: (speed: number) => void;
 }
 
+// Mixer buttons act on mouse down (so they never take focus from the pitch view), and on a
+// keyboard or screen reader click, which has detail 0. A real mouse click has detail >= 1
+// and was already handled on mouse down.
+const press = (fn: () => void) => ({
+  onMouseDown: (e: React.MouseEvent) => { e.preventDefault(); e.stopPropagation(); fn(); },
+  onClick: (e: React.MouseEvent) => { if (e.detail === 0) fn(); },
+});
+
 const Mixer: React.FC<MixerProps> = ({ 
   mixerState, 
   showSpectrogram, onToggleSpectrogram,
@@ -68,9 +76,11 @@ const Mixer: React.FC<MixerProps> = ({
         {/* Visual Toggle (Eye) */}
         {onVisualToggle !== undefined && (
             <button
-                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); onVisualToggle(); }}
-                className={`p-1 rounded hover:bg-gray-200 focus:outline-none transition-colors ${visualToggle ? 'text-gray-700' : 'text-gray-400'}`}
+                {...press(() => { onVisualToggle(); })}
+                className={`p-1 rounded hover:bg-gray-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors ${visualToggle ? 'text-gray-700' : 'text-gray-400'}`}
                 title={visualToggle ? "Hide Visuals" : "Show Visuals"}
+                aria-label={`Show ${label} in the view`}
+                aria-pressed={!!visualToggle}
             >
                 {visualToggle ? <Eye size={16} /> : <EyeOff size={16} />}
             </button>
@@ -78,12 +88,14 @@ const Mixer: React.FC<MixerProps> = ({
 
         {/* Audio Toggle Button */}
         <button
-            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); onToggle(); }}
+            {...press(() => { onToggle(); })}
             className={`
-                flex items-center gap-2 px-2 py-1 rounded-sm text-sm font-semibold focus:outline-none transition-colors
+                flex items-center gap-2 px-2 py-1 rounded-sm text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors
                 ${enabled ? 'text-gray-800' : 'text-gray-400'}
             `}
             title={enabled ? "Mute" : "Unmute"}
+            aria-label={`Play ${label} track`}
+            aria-pressed={enabled}
         >
             <Icon size={16} />
             <span className="w-20 text-left truncate">{label}</span>
@@ -99,6 +111,8 @@ const Mixer: React.FC<MixerProps> = ({
                 step="0.01" 
                 value={volume}
                 disabled={!enabled}
+                aria-label={`${label} volume`}
+                aria-valuetext={`${Math.round(volume * 100)} percent`}
                 onMouseDown={(e) => e.stopPropagation()}
                 onChange={(e) => onVolumeChange(parseFloat(e.target.value))}
                 className="w-20 h-2 bg-gray-300 rounded-lg appearance-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed accent-blue-600 hover:accent-blue-700"
@@ -108,14 +122,16 @@ const Mixer: React.FC<MixerProps> = ({
   );
 
   return (
-    <div className="h-16 bg-gray-50 border-t border-gray-300 flex items-center justify-center px-4 gap-4 z-20">
+    <section aria-label="Mixer" className="h-16 bg-gray-50 border-t border-gray-300 flex items-center justify-center px-4 gap-4 z-20">
       
       {/* Speed Control (New Location) */}
       <div className="relative" ref={speedMenuRef}>
           <button 
-             onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); setShowSpeedMenu(!showSpeedMenu); }}
-             className="flex items-center gap-2 px-3 py-2 rounded-md border shadow-sm bg-white border-gray-200 text-gray-700 hover:bg-gray-50 focus:outline-none transition-all"
+             {...press(() => { setShowSpeedMenu(!showSpeedMenu); })}
+             className="flex items-center gap-2 px-3 py-2 rounded-md border shadow-sm bg-white border-gray-200 text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-all"
              title="Playback Speed"
+             aria-label={`Playback speed ${playbackSpeed} times`}
+             aria-expanded={showSpeedMenu}
           >
              <Gauge size={18} />
              <span className="text-sm font-semibold w-8 text-center">{playbackSpeed}x</span>
@@ -125,7 +141,8 @@ const Mixer: React.FC<MixerProps> = ({
                   {[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0].map(speed => (
                       <button
                         key={speed}
-                        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); onPlaybackSpeedChange(speed); setShowSpeedMenu(false); }}
+                        {...press(() => { onPlaybackSpeedChange(speed); setShowSpeedMenu(false); })}
+                        aria-pressed={playbackSpeed === speed}
                         className={`w-full text-left px-3 py-1.5 hover:bg-blue-50 ${playbackSpeed === speed ? 'bg-blue-100 font-bold' : ''}`}
                       >
                         {speed}x
@@ -171,19 +188,20 @@ const Mixer: React.FC<MixerProps> = ({
       <div className="w-px h-8 bg-gray-300 mx-2"></div>
 
       <button
-        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); onToggleSpectrogram(); }}
+        {...press(() => { onToggleSpectrogram(); })}
         className={`
-            flex items-center gap-2 px-4 py-2 rounded-md border shadow-sm transition-all font-semibold text-sm focus:outline-none
+            flex items-center gap-2 px-4 py-2 rounded-md border shadow-sm transition-all font-semibold text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600
             ${showSpectrogram
                 ? 'bg-purple-100 border-purple-300 text-purple-900' 
                 : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'}
         `}
         title="Toggle Spectrogram"
+        aria-pressed={showSpectrogram}
       >
         <Waves size={18} />
         <span>Spectrogram</span>
       </button>
-    </div>
+    </section>
   );
 };
 
