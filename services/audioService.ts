@@ -17,6 +17,8 @@ const firstIndexAtOrAfter = <T,>(items: T[], timeOf: (item: T) => number, t: num
   return lo;
 };
 
+export type Earcon = 'success' | 'done' | 'delete' | 'undo' | 'edge' | 'error';
+
 export class AudioService {
   private context: AudioContext;
   private source: AudioBufferSourceNode | null = null;
@@ -59,6 +61,14 @@ export class AudioService {
   private synthNotes: Note[] = [];
   private noteIndex = 0;
   private endBufferTime = Infinity;
+
+  // Auditioning (one note at a time) and earcons go straight to the speakers, past the
+  // mixer, so muting a track in the mixer never silences them
+  private auditionGain: GainNode;
+  private earconGain: GainNode;
+  private auditionNodes: AudioScheduledSourceNode[] = [];
+  private auditionEndsAt = 0;
+  private earconsEnabled = true;
 
   constructor() {
     // Optimization: latencyHint 'playback' encourages the browser to use high-quality resampling/time-stretching algorithms
@@ -103,6 +113,130 @@ export class AudioService {
     this.notesGain.connect(this.notesPanner);
     this.notesPanner.connect(this.masterGain);
     this.notesPanner.connect(this.reverbNode);
+
+    this.auditionGain = this.context.createGain();
+    this.auditionGain.gain.value = 0.8;
+    this.auditionGain.connect(this.context.destination);
+    this.earconGain = this.context.createGain();
+    this.earconGain.gain.value = 0.3;
+    this.earconGain.connect(this.context.destination);
+  }
+
+  // --- Auditioning: hear one note, sung or corrected ---
+
+  // True while the main playback or an audition is sounding
+  isBusy(): boolean {
+    return this.isPlaying || this.context.currentTime < this.auditionEndsAt;
+  }
+
+  get playing() {
+    return this.isPlaying;
+  }
+
+  stopAudition() {
+    this.auditionNodes.forEach(n => { try { n.stop(); } catch (e) {} n.disconnect(); });
+    this.auditionNodes = [];
+    this.auditionEndsAt = 0;
+  }
+
+  private resume() {
+    if (this.context.state === 'suspended') this.context.resume();
+  }
+
+  // Schedule part of the recording at context time `at`; returns when it ends
+  private clipAt(buffer: AudioBuffer, start: number, end: number, at: number) {
+    const dur = Math.max(0.02, Math.min(end, buffer.duration) - start);
+    const src = this.context.createBufferSource();
+    src.buffer = buffer;
+    const env = this.context.createGain();
+    // 5 ms fades so the cut edges do not click
+    env.gain.setValueAtTime(0, at);
+    env.gain.linearRampToValueAtTime(1, at + 0.005);
+    env.gain.setValueAtTime(1, at + dur - 0.005);
+    env.gain.linearRampToValueAtTime(0, at + dur);
+    src.connect(env);
+    env.connect(this.auditionGain);
+    src.start(at, start);
+    src.stop(at + dur);
+    this.auditionNodes.push(src);
+    return at + dur;
+  }
+
+  // Schedule a plain tone (the corrected note) at context time `at`; returns when it ends
+  private toneAt(freq: number, dur: number, at: number) {
+    const osc = this.context.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, at);
+    const env = this.context.createGain();
+    env.gain.setValueAtTime(0, at);
+    env.gain.linearRampToValueAtTime(0.35, at + 0.015);
+    env.gain.setValueAtTime(0.35, at + Math.max(0.02, dur - 0.04));
+    env.gain.linearRampToValueAtTime(0, at + dur);
+    osc.connect(env);
+    env.connect(this.auditionGain);
+    osc.start(at);
+    osc.stop(at + dur);
+    this.auditionNodes.push(osc);
+    return at + dur;
+  }
+
+  // Tone length for a note: its own length, but long enough to judge and not too long to wait for
+  private toneLength = (start: number, end: number) => Math.max(0.35, Math.min(1.5, end - start));
+
+  auditionClip(buffer: AudioBuffer, start: number, end: number) {
+    this.stopAudition();
+    this.resume();
+    this.auditionEndsAt = this.clipAt(buffer, start, end, this.context.currentTime + 0.03);
+  }
+
+  auditionTone(freq: number, start: number, end: number) {
+    this.stopAudition();
+    this.resume();
+    this.auditionEndsAt = this.toneAt(freq, this.toneLength(start, end), this.context.currentTime + 0.03);
+  }
+
+  // The sung note, a short pause, then the corrected note
+  auditionCompare(buffer: AudioBuffer, start: number, end: number, freq: number) {
+    this.stopAudition();
+    this.resume();
+    const afterClip = this.clipAt(buffer, start, end, this.context.currentTime + 0.03);
+    this.auditionEndsAt = this.toneAt(freq, this.toneLength(start, end), afterClip + 0.25);
+  }
+
+  // --- Earcons: short sounds that confirm an action ---
+
+  setEarcons(enabled: boolean, volume: number) {
+    this.earconsEnabled = enabled;
+    this.earconGain.gain.setTargetAtTime(Math.max(0, Math.min(1, volume)), this.context.currentTime, 0.01);
+  }
+
+  // Skipped while music or a note is sounding, so they never cover what is being listened to
+  earcon(kind: Earcon) {
+    if (!this.earconsEnabled || this.isBusy()) return;
+    this.resume();
+    const t = this.context.currentTime + 0.01;
+    const blip = (freq: number, at: number, dur: number, type: OscillatorType = 'sine', endFreq?: number) => {
+      const osc = this.context.createOscillator();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, at);
+      if (endFreq) osc.frequency.exponentialRampToValueAtTime(endFreq, at + dur);
+      const env = this.context.createGain();
+      env.gain.setValueAtTime(0, at);
+      env.gain.linearRampToValueAtTime(1, at + 0.005);
+      env.gain.exponentialRampToValueAtTime(0.001, at + dur);
+      osc.connect(env);
+      env.connect(this.earconGain);
+      osc.start(at);
+      osc.stop(at + dur + 0.01);
+    };
+    switch (kind) {
+      case 'success': blip(880, t, 0.06); blip(1320, t + 0.06, 0.08); break;
+      case 'done': blip(660, t, 0.07); blip(880, t + 0.08, 0.07); blip(1320, t + 0.16, 0.12); break;
+      case 'delete': blip(700, t, 0.12, 'sine', 300); break;
+      case 'undo': blip(1320, t, 0.06); blip(880, t + 0.06, 0.08); break;
+      case 'edge': blip(440, t, 0.04, 'triangle'); break;
+      case 'error': blip(150, t, 0.15, 'square'); break;
+    }
   }
 
   // Create a synthetic Impulse Response for reverb
@@ -154,6 +288,7 @@ export class AudioService {
       playbackRate: number = 1.0
   ) {
     if (this.isPlaying) this.stop();
+    this.stopAudition();
 
     if (this.context.state === 'suspended') {
       this.context.resume();

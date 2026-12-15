@@ -149,6 +149,7 @@ const WaveformNavigator: React.FC<WaveformNavigatorProps> = ({
     <div 
       ref={containerRef} 
       data-testid="minimap"
+      aria-hidden="true"
       className="relative w-full h-16 bg-white border-t border-gray-300 cursor-crosshair overflow-hidden group select-none"
       onMouseDown={handleMouseDown}
     >
